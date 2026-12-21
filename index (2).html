@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Copa do Mundo das Músicas 2026</title>
+<link href="https://fonts.googleapis.com/css2?family=Anybody:wght@800&family=Figtree:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#f3f6ff;--card:#fff;--tx:#17163a;--a:#2b35d8;--b:#d6246e;--ouro:#f5b800}
+@media(prefers-color-scheme:dark){:root{--bg:#121136;--card:#1d1c4d;--tx:#f1f1ff;--a:#6670ff;--b:#ff4f93}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px Figtree,sans-serif}
+main{max-width:1000px;margin:auto;padding:16px}
+h1,h2{font-family:Anybody,sans-serif;text-align:center;margin:12px 0}
+.box{background:var(--card);border-radius:12px;padding:16px;margin:12px 0}
+input,textarea{width:100%;padding:10px;margin:6px 0;border:1px solid #8886;border-radius:8px;background:var(--bg);color:var(--tx);font:inherit}
+button{padding:11px 18px;border:0;border-radius:8px;background:var(--a);color:#fff;font:600 16px Figtree,sans-serif;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+.duelo{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}
+.lado{background:var(--card);border-radius:12px;padding:10px;border-top:8px solid var(--a)}
+.lado+.lado{border-color:var(--b)}
+.lado iframe{width:100%;aspect-ratio:16/9;border:0;border-radius:8px}
+.lado button{width:100%}
+.lado+.lado button{background:var(--b)}
+.lado.venceu{outline:4px solid var(--ouro)}
+.centro{text-align:center}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>Copa do Mundo das Músicas 2026</h1>
+
+<section id="entrada" class="box">
+  <input id="nome" maxlength="20" placeholder="Seu nome">
+  <input id="codigo" maxlength="5" placeholder="Código da sala (para entrar)">
+  <button id="entrar">Entrar na sala</button>
+  <hr>
+  <p>Para criar uma sala, cole <b>um link do YouTube por linha</b> (o título é buscado sozinho). São 128 (para testar, vale 2, 4, 8, 16, 32 ou 64).</p>
+  <textarea id="lista" rows="8"></textarea>
+  <button id="criar">Criar sala</button>
+  <button id="continuar" hidden>Continuar copa salva</button>
+</section>
+
+<p id="aviso" class="centro" role="status"></p>
+
+<section id="jogo" hidden>
+  <h2 id="fase"></h2>
+  <p id="info" class="centro"></p>
+  <div id="duelo" class="duelo">
+    <div class="lado"><iframe allow="autoplay; encrypted-media; fullscreen" title="Música A"></iframe><h3></h3><button>Votar nesta</button><p></p></div>
+    <div class="lado"><iframe allow="autoplay; encrypted-media; fullscreen" title="Música B"></iframe><h3></h3><button>Votar nesta</button><p></p></div>
+  </div>
+  <p class="centro" id="pessoas"></p>
+  <p class="centro"><button id="acao" hidden></button></p>
+</section>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+const $ = s => document.querySelector(s);
+const lados = document.querySelectorAll('.lado');
+const PREFIXO = 'copamusicas2026/';
+const SERVIDOR = 'wss://broker.emqx.io:8084/mqtt';
+const SALVO = 'copa2026';
+let souHost = false, cliente, meuId = Math.random().toString(36).slice(2, 10), sala = '', H, estado, meuVoto = null, chave = '';
+
+const ler = k => { try { return localStorage.getItem(k); } catch { return null; } };
+const gravar = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+const aviso = t => $('#aviso').textContent = t;
+const embaralhar = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.random() * (i + 1) | 0; [a[i], a[j]] = [a[j], a[i]]; } return a; };
+
+$('#lista').value = ler('lista2026') || '';
+$('#continuar').hidden = !ler(SALVO);
+
+function lerLista() {
+  const linhas = $('#lista').value.split('\n').map(l => l.trim()).filter(Boolean);
+  const musicas = linhas.map((l, i) => {
+    const p = l.split('|');
+    const id = (p.pop().match(/(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([\w-]{11})/) || [])[1];
+    const n = p.join('|').trim();
+    if (!id) throw `Linha ${i + 1} inválida: cole um link do YouTube.`;
+    return { n, id };
+  });
+  const q = musicas.length;
+  if (q < 2 || q > 128 || (q & (q - 1))) throw `A lista tem ${q} músicas. Precisa ter 128 (ou 64, 32, 16, 8, 4, 2).`;
+  const repetida = musicas.findIndex((m, i) => musicas.findIndex(o => o.id === m.id) !== i);
+  if (repetida >= 0) throw `Linha ${repetida + 1}: esse vídeo já está na lista.`;
+  return musicas;
+}
+
+// Busca o título de quem veio só com o link
+async function buscarTitulos(musicas) {
+  let prontos = 0;
+  const falta = musicas.filter(m => !m.n);
+  const total = falta.length;
+  const trabalhar = async () => {
+    for (let m; (m = falta.shift());) {
+      try {
+        const r = await fetch('https://noembed.com/embed?url=https://www.youtube.com/watch?v=' + m.id, { signal: AbortSignal.timeout(8000) });
+        m.n = (await r.json()).title;
+      } catch {}
+      m.n ||= 'Música ' + (musicas.indexOf(m) + 1);
+      aviso(`Buscando títulos: ${++prontos} de ${total}`);
+    }
+  };
+  await Promise.all(Array.from({ length: 6 }, trabalhar));
+}
+
+// ---------- CONEXÃO ----------
+const topico = fim => PREFIXO + sala + '/' + fim;
+const enviar = (destino, msg) => cliente.publish(topico(destino), JSON.stringify(msg), { qos: 1 });
+function conectar(ouvir, despedida, aoReceber, aoConectar) {
+  cliente?.end(true);
+  // "will": o servidor avisa os outros se esta aba cair
+  cliente = mqtt.connect(SERVIDOR, { connectTimeout: 10000, will: { topic: topico(despedida.destino), payload: JSON.stringify(despedida.msg), qos: 1 } });
+  cliente.on('connect', () => cliente.subscribe(topico(ouvir), { qos: 1 }, erro => erro ? aviso('Não foi possível entrar no canal da sala.') : aoConectar()));
+  cliente.on('message', (_, dados) => { try { aoReceber(JSON.parse(dados.toString())); } catch (e) { console.error(e); } });
+  cliente.on('error', e => aviso('Erro de conexão: ' + e.message));
+  cliente.on('offline', () => aviso('Sem conexão com o servidor de salas. Tentando de novo...'));
+}
+
+// ---------- HOST (quem cria a sala controla o jogo) ----------
+function abrirSala(dados) {
+  const nome = $('#nome').value.trim() || 'Anfitrião';
+  sala = dados.sala;
+  H = { ...dados, fase: 'voto', votos: new Map(), res: null, gente: new Map([['host', { nome }]]) };
+  aviso('Criando sala...');
+  conectar('host', { destino: 'estado', msg: { t: 'caiu' } }, m => {
+    if (m.t === 'oi') { H.gente.set(m.de, { nome: String(m.nome).slice(0, 20) }); publicar(); }
+    if (m.t === 'voto') votar(m.de, m.lado, m.chave);
+    if (m.t === 'saiu' && H.gente.delete(m.de)) { H.votos.delete(m.de); conferir(); }
+  }, () => { souHost = true; entrarNoJogo(); publicar(); });
+}
+const chaveAtual = () => H.rodada.length + ':' + H.i;
+
+function votar(quem, lado, k) {
+  if (H.fase !== 'voto' || k !== chaveAtual() || !H.gente.has(quem) || (lado !== 0 && lado !== 1)) return;
+  H.votos.set(quem, lado);
+  conferir();
+}
+function conferir(forcar) {
+  if (H.fase === 'voto' && H.votos.size && (forcar || H.votos.size >= H.gente.size)) {
+    const nomes = [[], []];
+    H.votos.forEach((lado, q) => nomes[lado].push(H.gente.get(q).nome));
+    const sorteio = nomes[0].length === nomes[1].length;
+    const venc = sorteio ? Math.random() * 2 | 0 : +(nomes[1].length > nomes[0].length);
+    H.res = { nomes, venc, sorteio };
+    H.fase = 'resultado';
+  }
+  publicar();
+}
+function avancar() {
+  if (H.fase === 'voto') return conferir(true);
+  H.prox.push(H.rodada[H.i + H.res.venc]);
+  H.i += 2;
+  if (H.i >= H.rodada.length) {
+    if (H.prox.length === 1) { H.fase = 'campea'; return publicar(); }
+    H.rodada = H.prox; H.prox = []; H.i = 0;
+  }
+  H.fase = 'voto'; H.votos.clear(); H.res = null;
+  publicar();
+}
+function publicar() {
+  if (H.fase === 'campea') { try { localStorage.removeItem(SALVO); } catch {} }
+  else gravar(SALVO, JSON.stringify({ sala, rodada: H.rodada, prox: H.fase === 'resultado' ? H.prox : H.prox, i: H.i }));
+  // Os votos em si nunca saem daqui antes da contagem, só quem já votou
+  const s = {
+    t: 'estado', sala, fase: H.fase, chave: chaveAtual(), total: H.rodada.length, jogo: H.i / 2 + 1,
+    par: H.rodada.slice(H.i, H.i + 2), res: H.res, campea: H.prox[0],
+    gente: [...H.gente].map(([id, p]) => ({ nome: p.nome, votou: H.votos.has(id) }))
+  };
+  enviar('estado', s);
+  mostrar(s);
+}
+
+// ---------- CONVIDADO ----------
+function entrar() {
+  const nome = $('#nome').value.trim();
+  sala = $('#codigo').value.trim().toUpperCase();
+  if (!nome || !/^[A-Z0-9]{5}$/.test(sala)) return aviso('Digite seu nome e o código de 5 caracteres da sala.');
+  aviso('Conectando...');
+  let dentro = false;
+  const espera = setTimeout(() => aviso('Sala não encontrada. Confira o código e se o anfitrião está com a aba aberta.'), 12000);
+  conectar('estado', { destino: 'host', msg: { t: 'saiu', de: meuId } }, m => {
+    if (m.t === 'caiu') return aviso('O anfitrião caiu. Aguarde ele voltar.');
+    clearTimeout(espera);
+    if (!dentro) { dentro = true; entrarNoJogo(); }
+    aviso('');
+    mostrar(m);
+  }, () => enviar('host', { t: 'oi', de: meuId, nome }));
+}
+
+// ---------- TELA ----------
+function entrarNoJogo() { $('#entrada').hidden = true; $('#jogo').hidden = false; aviso(''); }
+
+function video(iframe, id) {
+  if (iframe.dataset.id === id) return; // não reinicia o vídeo a cada voto
+  iframe.dataset.id = id;
+  iframe.src = 'https://www.youtube.com/embed/' + encodeURIComponent(id);
+}
+function mostrar(s) {
+  estado = s;
+  if (s.chave !== chave) { chave = s.chave; meuVoto = null; }
+  const fim = s.fase === 'campea', revelado = s.fase === 'resultado';
+  const nomes = { 16: 'Oitavas de final', 8: 'Quartas de final', 4: 'Semifinal', 2: 'Final' };
+  $('#fase').textContent = fim ? '🏆 Música campeã' : nomes[s.total] || `Fase de ${s.total} músicas`;
+  $('#info').textContent = `Sala ${s.sala}` + (fim ? '' : `, duelo ${s.jogo} de ${s.total / 2}`) + (revelado && s.res.sorteio ? '. Empate, decidido no sorteio!' : '');
+  lados.forEach((el, l) => {
+    const m = fim ? (l ? null : s.campea) : s.par[l];
+    el.hidden = !m;
+    if (!m) return;
+    video(el.querySelector('iframe'), m.id);
+    el.querySelector('h3').textContent = m.n;
+    const b = el.querySelector('button');
+    b.hidden = s.fase !== 'voto';
+    b.textContent = meuVoto === l ? 'Seu voto ✓' : 'Votar nesta';
+    el.querySelector('p').textContent = revelado ? `${s.res.nomes[l].length} voto(s): ${s.res.nomes[l].join(', ')}` : '';
+    el.classList.toggle('venceu', fim || (revelado && s.res.venc === l));
+  });
+  $('#pessoas').textContent = fim ? '' : s.gente.map(p => p.nome + (p.votou ? ' ✅' : ' ⏳')).join('   ');
+  const a = $('#acao');
+  a.hidden = !souHost || fim;
+  a.textContent = revelado ? 'Continuar' : 'Contar votos agora';
+  a.disabled = !revelado && !s.gente.some(p => p.votou);
+}
+
+lados.forEach((el, l) => el.querySelector('button').onclick = () => {
+  meuVoto = l;
+  if (souHost) votar('host', l, chave);
+  else { enviar('host', { t: 'voto', de: meuId, lado: l, chave }); mostrar(estado); }
+});
+$('#entrar').onclick = entrar;
+$('#acao').onclick = avancar;
+$('#criar').onclick = async () => {
+  try {
+    const musicas = lerLista();
+    gravar('lista2026', $('#lista').value);
+    $('#criar').disabled = true;
+    await buscarTitulos(musicas);
+    $('#criar').disabled = false;
+    const codigo = Math.random().toString(36).slice(2, 7).toUpperCase();
+    abrirSala({ sala: codigo, rodada: embaralhar(musicas), prox: [], i: 0 });
+  } catch (e) { aviso(String(e)); }
+};
+$('#continuar').onclick = () => {
+  try { abrirSala(JSON.parse(ler(SALVO))); } catch { aviso('Não foi possível abrir a copa salva.'); }
+};
+</script>
+</body>
+</html>
